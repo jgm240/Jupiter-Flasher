@@ -45,7 +45,7 @@ Raw device access needs root on macOS, so DD / Test / Clone ask for your adminis
 * **Vista / 7 / 8 / 8.1** – detected from `install.wim`. 64-bit Vista/7 ISOs have no UEFI boot loader, so it is extracted
   from `install.wim` (needs wimlib); 8 and 8.1 ship their own. Legacy BIOS boot uses the disc's `bootsect.exe`. Vista/7 have
   no USB 3.0 drivers – use a USB 2.0 port. Microsoft no longer distributes these versions, so bring your own ISO and check
-  it with the checksum box. Tested with synthetic images (detection, flashing, split `install.swm`, verify); not yet
+  it with the checksum box. ISOs whose `install.wim` uses solid compression (which `wimlib` can't split for FAT32) are recompressed to a temporary standard copy first, which takes a few minutes and some free space on the Mac. Tested with synthetic images (detection, flashing, split `install.swm`, verify); not yet
   booted from a real Windows 7/8 ISO.
 * **Windows 2000 / XP / 2003** – detected automatically. Legacy BIOS only, MBR scheme. Microsoft's NT5 boot code isn't on
   these discs, so Jupiter Flasher writes its own small MBR + FAT32 loader (`scripts/loaders/*.S`, rebuild with

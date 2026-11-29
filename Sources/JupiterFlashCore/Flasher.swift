@@ -177,8 +177,55 @@ public enum Flasher {
                     }
                 }
                 defer { poller.cancel() }
-                _ = try await Shell.run(wimlib, ["split", wimSource.path, dest.path, String(Limits.splitPartMiB)],
-                                        onLine: { log($0) })
+                do {
+                    _ = try await Shell.run(wimlib, ["split", wimSource.path, dest.path, String(Limits.splitPartMiB)],
+                                            onLine: { log($0) })
+                } catch let e as ShellError where e.output.localizedCaseInsensitiveContains("solid") {
+                    // Newer ISOs (and some rebuilt ones) store install.wim with solid compression, which wimlib can't split.
+                    // Recompress a copy with ordinary compression, then split that.
+                    poller.cancel()
+                    log("install.wim uses solid compression, which can't be split. Making a standard-compression copy first – this takes a few minutes.")
+                    let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("jupiterflash-wim-\(UUID().uuidString)")
+                    try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+                    defer { try? FileManager.default.removeItem(at: tmpDir) }
+                    let need = Int64(Double(info.installImageSize) * 2.2) + 1_073_741_824
+                    if let free = Self.freeSpace(at: tmpDir), free < need {
+                        throw FlashError.message("Converting this install image needs about \(ByteFormat.string(need)) of free space on your Mac for a temporary copy, but only \(ByteFormat.string(free)) is free. Free some space and try again.")
+                    }
+                    let plain = tmpDir.appendingPathComponent("install.wim")
+                    let convertPoller = Task {
+                        while !Task.isCancelled {
+                            let size = ISOInspector.fileSize(plain)
+                            // The recompressed copy ends up roughly 1.4x the solid original.
+                            let frac = min(Double(size) / (Double(splitBytes) * 1.4), 0.98)
+                            report(Int64(frac * 0.5 * Double(splitBytes)), "Converting install.wim (\(ByteFormat.string(size)) written)")
+                            try? await Task.sleep(nanoseconds: 300_000_000)
+                        }
+                    }
+                    do {
+                        _ = try await Shell.run(wimlib, ["export", wimSource.path, "all", plain.path, "--compress=LZX:20"],
+                                                onLine: { log($0) })
+                    } catch { convertPoller.cancel(); throw error }
+                    convertPoller.cancel()
+                    try Task.checkCancellation()
+                    let plainSize = ISOInspector.fileSize(plain)
+                    if let free = Self.freeSpace(at: target), free < plainSize + 32 * 1_048_576 {
+                        throw FlashError.message("The drive is too small: after converting, the Windows image is \(ByteFormat.string(plainSize)) but only \(ByteFormat.string(free)) is free on the drive. Use a larger USB drive.")
+                    }
+                    let splitPoller = Task {
+                        while !Task.isCancelled {
+                            let written = ((try? FileManager.default.contentsOfDirectory(atPath: srcDir.path)) ?? [])
+                                .filter { $0.lowercased().hasPrefix("install") && $0.lowercased().hasSuffix(".swm") }
+                                .reduce(Int64(0)) { $0 + ISOInspector.fileSize(srcDir.appendingPathComponent($1)) }
+                            let frac = min(Double(written) / Double(max(plainSize, 1)), 1)
+                            report(Int64((0.5 + 0.5 * frac) * Double(splitBytes)), "Splitting install.wim (\(ByteFormat.string(written)) written)")
+                            try? await Task.sleep(nanoseconds: 300_000_000)
+                        }
+                    }
+                    defer { splitPoller.cancel() }
+                    _ = try await Shell.run(wimlib, ["split", plain.path, dest.path, String(Limits.splitPartMiB)],
+                                            onLine: { log($0) })
+                }
                 done += splitBytes
             }
 
@@ -315,6 +362,13 @@ public enum Flasher {
             if error is CancellationError || Task.isCancelled { throw CancellationError() }
             throw error
         }
+    }
+
+    /// Free bytes on the volume holding `url` (statfs-based, so it is right for FAT32 too).
+    static func freeSpace(at url: URL) -> Int64? {
+        guard let attrs = try? FileManager.default.attributesOfFileSystem(forPath: url.path),
+              let n = attrs[.systemFreeSize] as? NSNumber else { return nil }
+        return n.int64Value
     }
 
     // MARK: Verification
